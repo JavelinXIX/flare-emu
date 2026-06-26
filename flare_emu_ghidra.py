@@ -231,7 +231,11 @@ class GhidraAnalysisHelper(flare_emu.AnalysisHelper):
 
     def getSegmentDefinedSize(self, addr):
         block = self._get_memory_block(addr)
-        return block.getSize() if block is not None else None
+        if block is None:
+            return None
+        if hasattr(block, "isInitialized") and not block.isInitialized():
+            return 0
+        return block.getSize()
 
     def getSegments(self):
         return [block.getStart().getOffset() for block in self.memory.getBlocks()]

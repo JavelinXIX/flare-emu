@@ -1499,8 +1499,9 @@ class EmuHelper():
             self.uc.mem_unmap(region[0], region[1] - region[0] + 1)
 
     def resetEmulatorHeapAndStack(self):
+        binaryRegionStarts = getattr(self, "binaryRegionStarts", {self.baseAddr})
         for region in self.uc.mem_regions():
-            if region[0] != self.baseAddr:
+            if region[0] not in binaryRegionStarts:
                 self.uc.mem_unmap(region[0], region[1] - region[0] + 1)
                 self.logger.debug("unmapped %s to %s" % (
                     self.hexString(region[0]), self.hexString(region[1])))
@@ -1512,12 +1513,8 @@ class EmuHelper():
         baseAddr = self.analysisHelper.getMinimumAddr()
         endAddr = self.analysisHelper.getMaximumAddr()
         self.baseAddr = baseAddr
-        memsize = endAddr - baseAddr
-        memsize = self.pageAlignUp(memsize) + PAGESIZE
-        self.logger.debug("base addr: %s end addr: %s memsize: %s" % (self.hexString(baseAddr), 
-                      self.hexString(endAddr), self.hexString(memsize)))
-        # map all binary segments as one memory region for easier management
-        self.uc.mem_map(baseAddr & self.pageMask, memsize)
+        self.binaryRegionStarts = set()
+        self.logger.debug("base addr: %s end addr: %s" % (self.hexString(baseAddr), self.hexString(endAddr)))
         for segVA in self.analysisHelper.getSegments():
             # we don't want to map PAGEZERO
             if self.filetype == "MACHO" and segVA == 0:
@@ -1526,9 +1523,16 @@ class EmuHelper():
             endVA = self.analysisHelper.getSegmentEnd(segVA)
             segSizeTotal = endVA - segVA
             segSize = self.analysisHelper.getSegmentDefinedSize(segVA)
+            mapStart = segVA & self.pageMask
+            mapSize = self.pageAlignUp(endVA - mapStart)
             self.logger.debug("bytes in seg: %s" % self.hexString(segSize))
             self.logger.debug("mapping segment %s: %s - %s" %
                           (segName, self.hexString(segVA), self.hexString(endVA)))
+            if not self._regionOverlapsWithExistingRegion(mapStart, mapSize):
+                self.uc.mem_map(mapStart, mapSize)
+            region = self.getEmuMemRegion(segVA)
+            if region is not None:
+                self.binaryRegionStarts.add(region[0])
             if segSize > 0:
                 segBytes = self.analysisHelper.getBytes(segVA, segSize)
                 self.writeEmuMem(segVA, segBytes)
