@@ -37,6 +37,9 @@ ARMTHUMBNOP = b"\x00\xbf"
 ARMNOP = b"\x00\xf0\x20\xe3"
 ARM64NOP = b"\x1f\x20\x03\xd5"
 MAX_ALLOC_SIZE = 10 * 1024 * 1024
+MAX_CAPTURE_SIZE = 10 * 1024 * 1024
+MAX_CAPTURE_REGIONS = 32
+MAX_CAPTURE_INSTRUCTIONS = 10 * 1000 * 1000
 MAXCODEPATHS = 20
 MAXNODESEARCH = 100000
 try:
@@ -303,7 +306,6 @@ class EmuHelper():
             import idaapi
             
             
-        self.analysisHelperFramework = "Ghidra"
         self.initEmuHelper()
         if emuHelper is not None:
             self._cloneEmuMem(emuHelper)
@@ -374,6 +376,111 @@ class EmuHelper():
         mu.emu_start(startAddr, userData["funcEnd"], count=count)
         self.hookData = userData
         return mu
+
+    def emulateRangeToTarget(self, startAddr, targetAddr, captureRegions, registers=None, stack=None,
+                             instructionHook=None, callHook=None, memAccessHook=None, hookData=None,
+                             skipCalls=True, hookApis=True, strict=True, count=1000000):
+        """Emulate to a target address and capture bounded memory regions.
+
+        This is intended for automated unpacking and decoder workflows. Unlike
+        :meth:`emulateRange`, an instruction limit is mandatory. ``captureRegions``
+        must be a mapping of a caller-defined name to an ``(address, size)`` pair.
+        The target instruction is not executed; memory is captured as soon as its
+        address is reached.
+
+        The returned dictionary contains ``targetReached``, ``stopAddress``,
+        ``instructionLimit``, ``instructionsExecuted``, ``terminationReason``,
+        and ``captures``. If the instruction limit is exhausted before the
+        target is reached, ``targetReached`` is ``False``.
+        """
+        if not isinstance(startAddr, (int, long)) or startAddr < 0:
+            raise ValueError("startAddr must be a non-negative integer")
+        if not isinstance(targetAddr, (int, long)) or targetAddr < 0:
+            raise ValueError("targetAddr must be a non-negative integer")
+        if not isinstance(count, (int, long)) or isinstance(count, bool) or count <= 0:
+            raise ValueError("count must be a positive integer")
+        if count > MAX_CAPTURE_INSTRUCTIONS:
+            raise ValueError("count exceeds MAX_CAPTURE_INSTRUCTIONS")
+        if not isinstance(captureRegions, dict) or not captureRegions:
+            raise ValueError("captureRegions must be a non-empty mapping")
+        if len(captureRegions) > MAX_CAPTURE_REGIONS:
+            raise ValueError("too many capture regions")
+
+        normalizedRegions = []
+        totalSize = 0
+        for name, region in captureRegions.items():
+            if not isinstance(name, str) or not name:
+                raise ValueError("capture region names must be non-empty strings")
+            if (not isinstance(region, (tuple, list)) or len(region) != 2 or
+                    not isinstance(region[0], (int, long)) or isinstance(region[0], bool) or
+                    not isinstance(region[1], (int, long)) or isinstance(region[1], bool)):
+                raise ValueError("capture region values must be (address, size) pairs")
+            address, size = region
+            if address < 0 or size <= 0:
+                raise ValueError("capture addresses must be non-negative and sizes must be positive")
+            totalSize += size
+            if totalSize > MAX_CAPTURE_SIZE:
+                raise ValueError("total capture size exceeds MAX_CAPTURE_SIZE")
+            normalizedRegions.append((name, address, size))
+
+        result = {
+            "targetReached": False,
+            "stopAddress": None,
+            "instructionLimit": count,
+            "instructionsExecuted": 0,
+            "terminationReason": None,
+            "captures": {},
+        }
+        captureError = []
+
+        def captureHook(uc, address, size, userData):
+            result["instructionsExecuted"] += 1
+            if instructionHook is not None:
+                instructionHook(uc, address, size, userData)
+            if address != targetAddr or result["targetReached"]:
+                return
+
+            try:
+                captured = {}
+                for name, captureAddress, captureSize in normalizedRegions:
+                    region = self.getEmuMemRegion(captureAddress)
+                    if region is None or captureAddress + captureSize > region[1]:
+                        raise ValueError(
+                            "capture region %r is not fully mapped: 0x%x + 0x%x" %
+                            (name, captureAddress, captureSize)
+                        )
+                    captured[name] = bytes(self.getEmuBytes(captureAddress, captureSize))
+                result["captures"] = captured
+                result["targetReached"] = True
+                result["stopAddress"] = address
+                result["terminationReason"] = "target_reached"
+            except Exception as e:
+                captureError.append(e)
+            finally:
+                self.stopEmulation(userData)
+
+        internalHookData = dict(hookData or {})
+        self.emulateRange(
+            startAddr,
+            registers=registers,
+            stack=stack,
+            instructionHook=captureHook,
+            callHook=callHook,
+            memAccessHook=memAccessHook,
+            hookData=internalHookData,
+            skipCalls=skipCalls,
+            hookApis=hookApis,
+            strict=strict,
+            count=count,
+        )
+        if captureError:
+            raise RuntimeError("failed to capture emulated memory: %s" % captureError[0])
+        if result["terminationReason"] is None:
+            if result["instructionsExecuted"] >= count:
+                result["terminationReason"] = "instruction_limit"
+            else:
+                result["terminationReason"] = "function_end"
+        return result
         
     # call emulateRange using selected instructions in IDA Pro as start/end addresses
     def emulateSelection(self, registers=None, stack=None, instructionHook=None, callHook=None,
@@ -1549,13 +1656,13 @@ class EmuHelper():
 
     def isValidEmuPtr(self, ptr):
         for region in self.uc.mem_regions():
-            if ptr >= region[0] and ptr < region[1]:
+            if ptr >= region[0] and ptr <= region[1]:
                 return True
         return False
         
     def getEmuMemRegion(self, addr):
         for region in self.uc.mem_regions():
-            if addr >= region[0] and addr < region[1]:
+            if addr >= region[0] and addr <= region[1]:
                 return (region[0], region[1] + 1)
         return None
         

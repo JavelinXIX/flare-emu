@@ -178,6 +178,20 @@ There are two differences with this script. First, the `EmuHelper` constructor t
 
 `emulateFrom(startAddr, registers=None, stack=None, instructionHook=None, callHook=None, memAccessHook=None, hookData=None, skipCalls=True, hookApis=True, strict=True, count=0)` - This API is useful in cases where function boundaries are not clearly defined as is often the case with obfuscated binaries or shellcode. You provide a starting address as `startAddr`, and it will emulate until there is nothing left to emulate or you stop emulation in one of your hooks. This can be called with the `strict` parameter set to `False` to enable dynamic code discovery; `flare-emu` will have IDA Pro make instructions as they are encountered during emulation.
 
+`emulateRangeToTarget(startAddr, targetAddr, captureRegions, ..., count=1000000)` - Emulates from `startAddr` until `targetAddr` is reached, captures one or more bounded memory regions, and stops before executing the target instruction. This is useful for deterministic decoder and unpacker automation. `captureRegions` is a mapping such as `{"payload": (address, size)}`. A positive instruction limit is mandatory; at most 32 regions and 10 MiB total may be captured. The result contains `targetReached`, `stopAddress`, `instructionLimit`, `instructionsExecuted`, `terminationReason`, and `captures`. A false `targetReached` value means the instruction limit or normal function termination was reached first.
+
+```python
+result = eh.emulateRangeToTarget(
+    decoder_start,
+    create_thread_call,
+    {"decoded_stage": (output_address, output_size)},
+    count=2_000_000,
+)
+if not result["targetReached"]:
+    raise RuntimeError("decoder did not reach the expected hand-off")
+decoded_stage = result["captures"]["decoded_stage"]
+```
+
 
 ## [Utility Functions](#utility)
 The following is an incomplete list of some of the useful utility functions provided by the `EmuHelper` class.
