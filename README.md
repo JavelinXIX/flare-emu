@@ -178,7 +178,7 @@ There are two differences with this script. First, the `EmuHelper` constructor t
 
 `emulateFrom(startAddr, registers=None, stack=None, instructionHook=None, callHook=None, memAccessHook=None, hookData=None, skipCalls=True, hookApis=True, strict=True, count=0)` - This API is useful in cases where function boundaries are not clearly defined as is often the case with obfuscated binaries or shellcode. You provide a starting address as `startAddr`, and it will emulate until there is nothing left to emulate or you stop emulation in one of your hooks. This can be called with the `strict` parameter set to `False` to enable dynamic code discovery; `flare-emu` will have IDA Pro make instructions as they are encountered during emulation.
 
-`emulateRangeToTarget(startAddr, targetAddr, captureRegions, ..., count=1000000)` - Emulates from `startAddr` until `targetAddr` is reached, captures one or more bounded memory regions, and stops before executing the target instruction. This is useful for deterministic decoder and unpacker automation. `captureRegions` is a mapping such as `{"payload": (address, size)}`. A positive instruction limit is mandatory; at most 32 regions and 10 MiB total may be captured. The result contains `targetReached`, `stopAddress`, `instructionLimit`, `instructionsExecuted`, `terminationReason`, and `captures`. A false `targetReached` value means the instruction limit or normal function termination was reached first.
+`emulateRangeToTarget(startAddr, targetAddr, captureRegions=None, captureRegisters=None, ..., count=1000000)` - Emulates from `startAddr` until `targetAddr` is reached, captures one or more bounded memory regions, and stops before executing the target instruction. This is useful for deterministic decoder and unpacker automation. `captureRegions` maps a name to `(address, size)`. For runtime-allocated output, `captureRegisters` maps a name to `(register_name, signed_offset, size)` and resolves the address only at the stop instruction. A positive instruction limit is mandatory; at most 32 regions and 10 MiB total may be captured. The result contains `targetReached`, `stopAddress`, `instructionLimit`, `instructionsExecuted`, `terminationReason`, `captureAddresses`, and `captures`. A false `targetReached` value means the instruction limit or normal function termination was reached first.
 
 ```python
 result = eh.emulateRangeToTarget(
@@ -191,6 +191,8 @@ if not result["targetReached"]:
     raise RuntimeError("decoder did not reach the expected hand-off")
 decoded_stage = result["captures"]["decoded_stage"]
 ```
+
+`setupWindowsEnvironment()` - For x86/x64 PE emulation, installs a deterministic minimal TEB, PEB and loader module list. It includes the current image plus bounded synthetic `kernel32.dll` and `ntdll.dll` export images so PEB-walking/export-hash resolver code can run without a native Windows process. Synthetic export stubs return zero; this is not a full Windows process model. The normal flare-emu API hooks remain responsible for modeled API behavior.
 
 
 ## [Utility Functions](#utility)

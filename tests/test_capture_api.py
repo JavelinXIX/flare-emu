@@ -3,6 +3,8 @@ import types
 import pytest
 
 import flare_emu
+import unicorn
+import unicorn.x86_const
 
 
 class FakeUnicorn(object):
@@ -60,6 +62,7 @@ def test_emulate_range_to_target_captures_and_stops():
         "instructionsExecuted": 3,
         "terminationReason": "target_reached",
         "captures": {"stage": b"decoded"},
+        "captureAddresses": {"stage": 0x2000},
     }
     assert helper.uc.stopped is True
 
@@ -78,6 +81,22 @@ def test_emulate_range_to_target_reports_instruction_limit():
     assert result["instructionsExecuted"] == 2
     assert result["terminationReason"] == "instruction_limit"
     assert result["captures"] == {}
+
+
+def test_capture_address_can_be_resolved_from_register_at_target():
+    helper = make_helper([0x1000])
+    helper.regs = {"eax": 1}
+    helper.getRegVal = lambda name: 0x1ff0 if name == "eax" else 0
+
+    result = helper.emulateRangeToTarget(
+        0x1000,
+        0x1000,
+        captureRegisters={"stage": ("eax", 0x10, len(b"decoded"))},
+        count=1,
+    )
+
+    assert result["captures"]["stage"] == b"decoded"
+    assert result["captureAddresses"]["stage"] == 0x2000
 
 
 def test_capture_must_be_fully_mapped():
@@ -111,3 +130,39 @@ def test_last_byte_of_unicorn_region_is_valid():
 
     assert helper.isValidEmuPtr(last_byte) is True
     assert helper.getEmuMemRegion(last_byte) == (0x2000, 0x2000 + len(b"decoded"))
+
+
+@pytest.mark.parametrize("bits", [32, 64])
+def test_windows_environment_supports_peb_walks(bits):
+    helper = flare_emu.EmuHelper.__new__(flare_emu.EmuHelper)
+    helper.arch = unicorn.UC_ARCH_X86
+    helper.mode = unicorn.UC_MODE_32 if bits == 32 else unicorn.UC_MODE_64
+    helper.uc = unicorn.Uc(helper.arch, helper.mode)
+    helper.uc.mem_map(0x400000, 0x10000)
+    helper.baseAddr = 0x400000
+    helper.filetype = "PE"
+    helper.size_pointer = 4 if bits == 32 else 8
+    helper.pack_fmt = "<I" if bits == 32 else "<Q"
+    helper.pageMask = 0xfffff000 if bits == 32 else 0xfffffffffffff000
+    helper.allocMap = {}
+    helper.apiHooks = {"VirtualAlloc": object(), "CreateThread": object()}
+    helper.logger = type("Logger", (), {"debug": lambda *args: None})()
+    helper.analysisHelper = type(
+        "Analysis", (), {"getMaximumAddr": lambda self: 0x410000}
+    )()
+
+    environment = helper.setupWindowsEnvironment()
+
+    if bits == 32:
+        # mov eax, dword ptr fs:[0x30]; hlt
+        helper.uc.mem_write(0x400000, b"\x64\xa1\x30\x00\x00\x00\xf4")
+        helper.uc.emu_start(0x400000, 0x400007)
+        assert helper.uc.reg_read(unicorn.x86_const.UC_X86_REG_EAX) == environment["peb"]
+    else:
+        assert (helper.uc.reg_read(unicorn.x86_const.UC_X86_REG_GS_BASE)
+                == environment["teb"])
+    peb_offset = 0x30 if bits == 32 else 0x60
+    assert helper.getEmuPtr(environment["teb"] + peb_offset) == environment["peb"]
+    kernel = environment["modules"]["kernel32.dll"]
+    assert helper.getEmuBytes(kernel, 2) == b"MZ"
+    assert "VirtualAlloc" in environment["exports"]["kernel32.dll"]

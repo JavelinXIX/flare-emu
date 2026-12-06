@@ -377,14 +377,18 @@ class EmuHelper():
         self.hookData = userData
         return mu
 
-    def emulateRangeToTarget(self, startAddr, targetAddr, captureRegions, registers=None, stack=None,
+    def emulateRangeToTarget(self, startAddr, targetAddr, captureRegions=None, captureRegisters=None,
+                             registers=None, stack=None,
                              instructionHook=None, callHook=None, memAccessHook=None, hookData=None,
                              skipCalls=True, hookApis=True, strict=True, count=1000000):
         """Emulate to a target address and capture bounded memory regions.
 
         This is intended for automated unpacking and decoder workflows. Unlike
         :meth:`emulateRange`, an instruction limit is mandatory. ``captureRegions``
-        must be a mapping of a caller-defined name to an ``(address, size)`` pair.
+        may map a caller-defined name to an ``(address, size)`` pair.
+        ``captureRegisters`` may instead map a name to a
+        ``(register_name, signed_offset, size)`` tuple which is resolved only
+        when the target is reached.
         The target instruction is not executed; memory is captured as soon as its
         address is reached.
 
@@ -401,9 +405,13 @@ class EmuHelper():
             raise ValueError("count must be a positive integer")
         if count > MAX_CAPTURE_INSTRUCTIONS:
             raise ValueError("count exceeds MAX_CAPTURE_INSTRUCTIONS")
-        if not isinstance(captureRegions, dict) or not captureRegions:
-            raise ValueError("captureRegions must be a non-empty mapping")
-        if len(captureRegions) > MAX_CAPTURE_REGIONS:
+        captureRegions = captureRegions or {}
+        captureRegisters = captureRegisters or {}
+        if not isinstance(captureRegions, dict) or not isinstance(captureRegisters, dict):
+            raise ValueError("capture specifications must be mappings")
+        if not captureRegions and not captureRegisters:
+            raise ValueError("at least one capture region is required")
+        if len(captureRegions) + len(captureRegisters) > MAX_CAPTURE_REGIONS:
             raise ValueError("too many capture regions")
 
         normalizedRegions = []
@@ -422,6 +430,21 @@ class EmuHelper():
             if totalSize > MAX_CAPTURE_SIZE:
                 raise ValueError("total capture size exceeds MAX_CAPTURE_SIZE")
             normalizedRegions.append((name, address, size))
+        for name, region in captureRegisters.items():
+            if not isinstance(name, str) or not name:
+                raise ValueError("capture region names must be non-empty strings")
+            if (not isinstance(region, (tuple, list)) or len(region) != 3
+                    or not isinstance(region[0], str) or region[0] not in self.regs
+                    or not isinstance(region[1], (int, long)) or isinstance(region[1], bool)
+                    or not isinstance(region[2], (int, long)) or isinstance(region[2], bool)):
+                raise ValueError("register captures must be (register, offset, size) tuples")
+            register, offset, size = region
+            if size <= 0:
+                raise ValueError("capture sizes must be positive")
+            totalSize += size
+            if totalSize > MAX_CAPTURE_SIZE:
+                raise ValueError("total capture size exceeds MAX_CAPTURE_SIZE")
+            normalizedRegions.append((name, register, offset, size))
 
         result = {
             "targetReached": False,
@@ -430,6 +453,7 @@ class EmuHelper():
             "instructionsExecuted": 0,
             "terminationReason": None,
             "captures": {},
+            "captureAddresses": {},
         }
         captureError = []
 
@@ -442,7 +466,16 @@ class EmuHelper():
 
             try:
                 captured = {}
-                for name, captureAddress, captureSize in normalizedRegions:
+                captureAddresses = {}
+                for regionSpec in normalizedRegions:
+                    name = regionSpec[0]
+                    if len(regionSpec) == 3:
+                        captureAddress, captureSize = regionSpec[1:]
+                    else:
+                        register, offset, captureSize = regionSpec[1:]
+                        captureAddress = self.getRegVal(register) + offset
+                    if captureAddress < 0:
+                        raise ValueError("capture region %r resolved to a negative address" % name)
                     region = self.getEmuMemRegion(captureAddress)
                     if region is None or captureAddress + captureSize > region[1]:
                         raise ValueError(
@@ -450,7 +483,9 @@ class EmuHelper():
                             (name, captureAddress, captureSize)
                         )
                     captured[name] = bytes(self.getEmuBytes(captureAddress, captureSize))
+                    captureAddresses[name] = captureAddress
                 result["captures"] = captured
+                result["captureAddresses"] = captureAddresses
                 result["targetReached"] = True
                 result["stopAddress"] = address
                 result["terminationReason"] = "target_reached"
@@ -1035,6 +1070,155 @@ class EmuHelper():
     # returns a <size> bytearray of bytes read from <addr>
     def getEmuBytes(self, addr, size):
         return self.uc.mem_read(addr, size)
+
+    def _buildSyntheticExportModule(self, requestedBase, moduleName, exportNames):
+        """Map a bounded synthetic PE export image for PEB-walking code."""
+        if self.arch != unicorn.UC_ARCH_X86 or self.size_pointer not in (4, 8):
+            raise ValueError("synthetic Windows modules require x86/x64")
+        names = sorted(set(str(name) for name in exportNames if name))
+        if not names or len(names) > 512:
+            raise ValueError("synthetic export name count outside bounds")
+        imageSize = 0x10000
+        base = self.allocEmuMem(imageSize, requestedBase)
+        if base is None:
+            raise RuntimeError("unable to allocate synthetic Windows module")
+        image = bytearray(imageSize)
+        image[0:2] = b"MZ"
+        struct.pack_into("<I", image, 0x3c, 0x80)
+        image[0x80:0x84] = b"PE\x00\x00"
+        optional = 0x98
+        is64 = self.size_pointer == 8
+        struct.pack_into("<H", image, 0x84, 0x8664 if is64 else 0x14c)
+        struct.pack_into("<H", image, 0x86, 1)
+        struct.pack_into("<H", image, 0x94, 0xf0 if is64 else 0xe0)
+        struct.pack_into("<H", image, optional, 0x20b if is64 else 0x10b)
+        struct.pack_into("<I", image, optional + 56, imageSize)
+        struct.pack_into("<I", image, optional + 60, 0x400)
+        if is64:
+            struct.pack_into("<Q", image, optional + 24, base)
+            struct.pack_into("<I", image, optional + 108, 16)
+            dataDirectory = optional + 112
+        else:
+            struct.pack_into("<I", image, optional + 28, base)
+            struct.pack_into("<I", image, optional + 92, 16)
+            dataDirectory = optional + 96
+        struct.pack_into("<II", image, dataDirectory, 0x1000, 0x3000)
+
+        moduleNameRva = 0x1800
+        image[moduleNameRva:moduleNameRva + len(moduleName) + 1] = moduleName.encode("ascii") + b"\x00"
+        functionsRva, namesRva, ordinalsRva = 0x1200, 0x1400, 0x1600
+        nameCursor, stubCursor = 0x2000, 0x5000
+        struct.pack_into(
+            "<IIHHIIIIIII", image, 0x1000,
+            0, 0, 0, 0, moduleNameRva, 1, len(names), len(names),
+            functionsRva, namesRva, ordinalsRva,
+        )
+        exports = {}
+        for index, name in enumerate(names):
+            encoded = name.encode("ascii") + b"\x00"
+            if nameCursor + len(encoded) >= stubCursor or stubCursor + 3 >= imageSize:
+                raise ValueError("synthetic export image exceeded its fixed budget")
+            image[nameCursor:nameCursor + len(encoded)] = encoded
+            image[stubCursor:stubCursor + 3] = b"\x31\xc0\xc3"  # xor eax,eax; ret
+            struct.pack_into("<I", image, functionsRva + index * 4, stubCursor)
+            struct.pack_into("<I", image, namesRva + index * 4, nameCursor)
+            struct.pack_into("<H", image, ordinalsRva + index * 2, index)
+            exports[name] = base + stubCursor
+            nameCursor += len(encoded)
+            stubCursor += 8
+        self.writeEmuMem(base, image)
+        return base, imageSize, exports
+
+    def setupWindowsEnvironment(self):
+        """Create a deterministic minimal TEB/PEB/LDR environment.
+
+        This supports bounded PEB-walking and export-hash resolver code. It is
+        not a full Windows process model: only the current image and synthetic
+        kernel32/ntdll export images are listed, and export stubs return zero.
+        """
+        if self.filetype != "PE" or self.arch != unicorn.UC_ARCH_X86:
+            raise ValueError("Windows environment is supported only for x86/x64 PE images")
+        envRequested = 0x7ff00000 if self.size_pointer == 4 else 0x000000007ff00000
+        envBase = self.allocEmuMem(0x10000, envRequested)
+        if envBase is None:
+            raise RuntimeError("unable to allocate Windows environment")
+        teb, peb, ldr = envBase, envBase + 0x1000, envBase + 0x2000
+        exportNames = list(self.apiHooks) + [
+            "CreateThread", "ExitProcess", "GetProcAddress", "LoadLibraryA",
+            "LoadLibraryW", "VirtualProtect", "VirtualFree",
+        ]
+        firstModuleBase = 0x70000000 if self.size_pointer == 4 else 0x00007ffb00000000
+        kernelBase, kernelSize, kernelExports = self._buildSyntheticExportModule(
+            firstModuleBase, "kernel32.dll", exportNames)
+        ntdllBase, ntdllSize, ntdllExports = self._buildSyntheticExportModule(
+            firstModuleBase + 0x100000, "ntdll.dll", exportNames)
+
+        def writePtr(address, value):
+            self.writeEmuMem(address, struct.pack(self.pack_fmt, value))
+
+        if self.size_pointer == 4:
+            writePtr(teb + 0x30, peb)
+            writePtr(peb + 0x08, self.baseAddr)
+            writePtr(peb + 0x0c, ldr)
+            listHead = ldr + 0x0c
+            dllBaseOffset, sizeOffset = 0x18, 0x20
+            fullNameOffset, baseNameOffset = 0x24, 0x2c
+            entryStride = 0x80
+            # Unicorn's 32-bit FS_BASE register is a no-op. Install a small
+            # GDT and select a flat data descriptor whose base is the TEB.
+            gdt = envBase + 0x8000
+            limit = 0xfffff
+            descriptor = (
+                (limit & 0xffff)
+                | ((teb & 0xffffff) << 16)
+                | (0x93 << 40)
+                | (((limit >> 16) & 0xf) << 48)
+                | (0xc << 52)
+                | (((teb >> 24) & 0xff) << 56)
+            )
+            self.writeEmuMem(gdt, b"\x00" * 8 + struct.pack("<Q", descriptor))
+            self.uc.reg_write(unicorn.x86_const.UC_X86_REG_GDTR, (0, gdt, 0x0f, 0))
+            self.uc.reg_write(unicorn.x86_const.UC_X86_REG_FS, 0x08)
+        else:
+            writePtr(teb + 0x60, peb)
+            writePtr(peb + 0x10, self.baseAddr)
+            writePtr(peb + 0x18, ldr)
+            listHead = ldr + 0x10
+            dllBaseOffset, sizeOffset = 0x30, 0x40
+            fullNameOffset, baseNameOffset = 0x48, 0x58
+            entryStride = 0x100
+            self.uc.reg_write(unicorn.x86_const.UC_X86_REG_GS_BASE, teb)
+
+        modules = [
+            ("artifact.exe", self.baseAddr, max(0x1000, self.analysisHelper.getMaximumAddr() - self.baseAddr)),
+            ("kernel32.dll", kernelBase, kernelSize),
+            ("ntdll.dll", ntdllBase, ntdllSize),
+        ]
+        entries = [envBase + 0x3000 + index * entryStride for index in range(len(modules))]
+        stringCursor = envBase + 0x5000
+        writePtr(listHead, entries[0])
+        writePtr(listHead + self.size_pointer, entries[-1])
+        for index, (name, base, size) in enumerate(modules):
+            entry = entries[index]
+            writePtr(entry, entries[index + 1] if index + 1 < len(entries) else listHead)
+            writePtr(entry + self.size_pointer, entries[index - 1] if index else listHead)
+            writePtr(entry + dllBaseOffset, base)
+            self.writeEmuMem(entry + sizeOffset, struct.pack("<I", min(size, 0xffffffff)))
+            encoded = name.encode("utf-16le")
+            self.writeEmuMem(stringCursor, encoded + b"\x00\x00")
+            if self.size_pointer == 4:
+                unicodeValue = struct.pack("<HHI", len(encoded), len(encoded) + 2, stringCursor)
+            else:
+                unicodeValue = struct.pack("<HHIQ", len(encoded), len(encoded) + 2, 0, stringCursor)
+            self.writeEmuMem(entry + fullNameOffset, unicodeValue)
+            self.writeEmuMem(entry + baseNameOffset, unicodeValue)
+            stringCursor += len(encoded) + 2
+        self.windowsEnvironment = {
+            "teb": teb, "peb": peb, "ldr": ldr,
+            "modules": {name: base for name, base, _size in modules},
+            "exports": {"kernel32.dll": kernelExports, "ntdll.dll": ntdllExports},
+        }
+        return self.windowsEnvironment
 
     # reads pointer value in emulator's memory
     def getEmuPtr(self, va):
